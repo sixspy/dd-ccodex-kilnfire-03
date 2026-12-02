@@ -50,6 +50,12 @@ button.ghost { background: transparent; border: 1px solid var(--line); color: va
 .muted { color: var(--muted); font-size: 12px; }
 .tag-ok { color: var(--ok); }
 .tag-bad { color: var(--bad); }
+.audit-detail {
+  margin: 6px 0 0; padding: 8px 10px; max-width: 520px; white-space: pre-wrap;
+  word-break: break-all; background: #0c0a09; border: 1px solid var(--line);
+  border-radius: 6px; font-size: 12px; line-height: 1.5;
+}
+pre.audit-detail { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .row { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
 .row > * { flex: 1; min-width: 120px; }
 label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }

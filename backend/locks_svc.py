@@ -85,3 +85,71 @@ def require_holder(conn, lock_key: str, username: str) -> dict:
     if not holder or holder["holder"] != username:
         raise HTTPException(status_code=409, detail="未持锁不得写正式")
     return holder
+
+
+# 空桩超时回执互斥占位键：同一窑次并发封存只成一路
+TIMEOUT_RECEIPT_MUTEX = "超时回执互斥"
+
+
+def contention_key_for_firing(firing_id: int) -> str:
+    return f"{TIMEOUT_RECEIPT_MUTEX}:firing:{firing_id}"
+
+
+def _purge_if_expired(conn, lock_key: str, now: datetime) -> None:
+    holder = db.one(conn, "SELECT * FROM lock_holders WHERE lock_key=?", (lock_key,))
+    if holder and holder.get("expires_at") and datetime.fromisoformat(holder["expires_at"]) <= now:
+        # 崩溃残留：TTL 到期才允许清，正常在途事务不得动
+        conn.execute("DELETE FROM lock_holders WHERE lock_key=?", (lock_key,))
+        conn.commit()
+
+
+def acquire_in_tx(conn, lock_key: str, username: str, ttl_seconds: int = 120) -> bool:
+    """在调用方事务内机会式登记在途占位并写 won 争用痕。
+
+    这是快速门禁而非最终裁决：占位键有提交后释放窗口，真正保证“同窑次只成一路”
+    的是 curve_seals.firing_id 唯一约束（封存行持久、无窗口）。因此这里撞唯一
+    不抛错、返回 False 让流程继续，由封存戳 INSERT 的 IntegrityError 统一判败。
+    本连接若最终回滚，未提交的 won 痕会一并消失，不留伪胜痕。
+    """
+    now = datetime.now(timezone.utc)
+    _purge_if_expired(conn, lock_key, now)
+    expires = (now + timedelta(seconds=ttl_seconds)).isoformat()
+    registered = True
+    try:
+        conn.execute(
+            "INSERT INTO lock_holders(lock_key, holder, generation, expires_at) VALUES (?,?,1,?)",
+            (lock_key, username, expires),
+        )
+    except Exception:  # 已有在途占位：不阻断，交给封存唯一约束终裁
+        registered = False
+    conn.execute(
+        "INSERT INTO contention_traces(lock_key, actor, result, created_at) VALUES (?,?,'won',?)",
+        (lock_key, username, now.isoformat()),
+    )
+    return registered
+
+
+def record_lost(lock_key: str, username: str) -> None:
+    """落败方短事务：只留超时争用痕，正式封存位禁写。"""
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO contention_traces(lock_key, actor, result, created_at) VALUES (?,?,'lost',?)",
+            (lock_key, username, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def release_after_commit(lock_key: str, username: str) -> None:
+    """主事务提交后另开短事务释放占位键（正式封存位不留锁）。"""
+    conn = db.connect()
+    try:
+        conn.execute(
+            "DELETE FROM lock_holders WHERE lock_key=? AND holder=?",
+            (lock_key, username),
+        )
+        conn.commit()
+    finally:
+        conn.close()

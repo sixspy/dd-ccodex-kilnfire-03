@@ -22,9 +22,12 @@ def db_path() -> Path:
 def connect() -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # 并发封存争用「超时回执互斥」时，让后来者等锁而不是立刻 database is locked
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -139,8 +142,22 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
           id INTEGER PRIMARY KEY CHECK (id=1),
           connected INTEGER NOT NULL DEFAULT 0,
           last_temp_c REAL,
-          updated_at TEXT
+          updated_at TEXT,
+          status TEXT NOT NULL DEFAULT 'offline',
+          timeout_raw TEXT,
+          timeout_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS thermo_passcodes (
+          id INTEGER PRIMARY KEY,
+          firing_id INTEGER NOT NULL REFERENCES firings(id),
+          pass_token TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1,
+          issued_at TEXT NOT NULL,
+          revoked_at TEXT,
+          revoked_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_thermo_passcodes_firing
+          ON thermo_passcodes(firing_id, active);
         CREATE TABLE IF NOT EXISTS stub_humidity (
           id INTEGER PRIMARY KEY CHECK (id=1),
           connected INTEGER NOT NULL DEFAULT 0,
@@ -163,9 +180,49 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
         );
         """
     )
+    _migrate_live_schema(c)
     c.commit()
     if own:
         c.close()
+
+
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate_live_schema(conn: sqlite3.Connection) -> None:
+    """现网库已存在时的增量迁移：空桩超时态列 + 本窑次真通码表。
+
+    只增不删，老数据保留；stub_thermo 旧行按 connected 回填 status。
+    """
+    thermo_cols = _column_names(conn, "stub_thermo")
+    if "status" not in thermo_cols:
+        conn.execute("ALTER TABLE stub_thermo ADD COLUMN status TEXT NOT NULL DEFAULT 'offline'")
+    if "timeout_raw" not in thermo_cols:
+        conn.execute("ALTER TABLE stub_thermo ADD COLUMN timeout_raw TEXT")
+    if "timeout_at" not in thermo_cols:
+        conn.execute("ALTER TABLE stub_thermo ADD COLUMN timeout_at TEXT")
+    # 旧库只有 connected 0/1：1 回填 online，0 回填 offline（从未记录过 timeout）
+    conn.execute(
+        "UPDATE stub_thermo SET status=CASE WHEN connected=1 THEN 'online' ELSE 'offline' END "
+        "WHERE status IS NULL OR status=''"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS thermo_passcodes (
+          id INTEGER PRIMARY KEY,
+          firing_id INTEGER NOT NULL REFERENCES firings(id),
+          pass_token TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1,
+          issued_at TEXT NOT NULL,
+          revoked_at TEXT,
+          revoked_reason TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_thermo_passcodes_firing ON thermo_passcodes(firing_id, active)"
+    )
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

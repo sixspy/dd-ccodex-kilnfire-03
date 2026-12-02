@@ -71,6 +71,9 @@ def test_seal_blocks_point_edit(client):
             headers=h,
             json={"minute_offset": minute, "temp_c": temp},
         )
+    # 封存戳生成前必须先读到本窑次真通码（空桩在线时签发）
+    pc = client.post(f"/api/stubs/thermo/{fid}/passcode", headers=h, json={})
+    assert pc.status_code == 200
     client.post("/api/locks/acquire", headers=h, json={"lock_key": "curve-seal", "ttl_seconds": 60})
     seal = client.post(f"/api/curves/{fid}/seal", headers=h, json={"lock_key": "curve-seal"})
     assert seal.status_code == 200
